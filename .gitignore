@@ -1,0 +1,13 @@
+﻿build/
+build-*/
+updates/
+temp/
+files/nvngx_dlss.dll
+files/dxgi.dll
+files/dlssflow3_bridge.dll
+openvr_api.dll
+third_party/dlss/
+third_party/openvr/
+*.user
+*.suo
+.vs/

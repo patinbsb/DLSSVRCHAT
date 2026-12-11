@@ -1,0 +1,481 @@
+// Live control channel to the vrupscale app (see control_shared.h): applies settings the app
+// sends, runs its commands, and publishes what the upscaler is doing.
+#include "internal.h"
+#include "control_shared.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+namespace vu {
+
+namespace {
+
+HANDLE g_map = nullptr;
+VuShared *g_sh = nullptr;
+int32_t g_lastSettingsSeq = 0;
+int32_t g_lastCmdSeq = 0;
+DWORD g_lastPublish = 0;
+
+SRWLOCK g_ctlLock = SRWLOCK_INIT;   // texture table and event ring
+VuTexInfo g_texTab[kVuMaxTex];
+uint32_t g_texGen[kVuMaxTex];
+uint32_t g_texN = 0;
+char g_events[kVuEvents][160];
+uint32_t g_eventN = 0;
+
+struct RateRec { uint32_t id; uint64_t runs; };
+RateRec g_rates[kVuMaxStreams];
+int g_rateN = 0;
+DWORD g_rateTick = 0;
+LONG g_upsAtRate = 0;
+float g_upsPerSec = 0;
+LONG g_batchesAtRate = 0;
+float g_batchesPerSec = 0;
+
+void SeqWrite(volatile int32_t *seq, void *dst, const void *src, size_t n)
+{
+    InterlockedIncrement((volatile LONG *)seq);
+    MemoryBarrier();
+    memcpy(dst, src, n);
+    MemoryBarrier();
+    InterlockedIncrement((volatile LONG *)seq);
+}
+
+bool SeqRead(volatile int32_t *seq, void *dst, const void *src, size_t n, int32_t *seen)
+{
+    for (int tries = 0; tries < 256; ++tries) {
+        int32_t a = *seq;
+        if (a & 1) {
+            YieldProcessor();
+            continue;
+        }
+        MemoryBarrier();
+        memcpy(dst, src, n);
+        MemoryBarrier();
+        if (*seq == a) {
+            if (seen) *seen = a;
+            return true;
+        }
+    }
+    return false;
+}
+
+void CopyW(wchar_t *dst, size_t n, const std::wstring &s)
+{
+    size_t k = s.size() < n - 1 ? s.size() : n - 1;
+    memcpy(dst, s.data(), k * sizeof(wchar_t));
+    dst[k] = 0;
+}
+
+int32_t ModeToVu(Mode m) { return m == Mode::Fsr ? kVuModeFsr : (m == Mode::Bilinear ? kVuModeBilinear : kVuModeTemporal); }
+Mode ModeFromVu(int32_t m) { return m == kVuModeFsr ? Mode::Fsr : (m == kVuModeBilinear ? Mode::Bilinear : Mode::Temporal); }
+
+void ConfigToSettings(const Config &c, VuSettings &s)
+{
+    memset(&s, 0, sizeof(s));
+    s.enabled = c.enabled;
+    s.mode = ModeToVu(c.mode);
+    s.upscaleFactor = c.upscaleFactor;
+    s.fastHistory = c.sharpHistory ? 0 : 1;
+    s.bilinearEdges = c.bilinearEdges;
+    s.gazeFollow = c.gazeFollow;
+    s.gazeShow = c.gazeShow;
+    s.gazeOffset[0] = c.gazeOffset[0];
+    s.gazeOffset[1] = c.gazeOffset[1];
+    memcpy(s.eyeProj, c.eyeProj, sizeof(s.eyeProj));
+    s.sharpness = c.sharpness;
+    s.tint = c.tint;
+    s.hotkeys = c.hotkeys;
+    s.maxWeight = c.maxWeight;
+    s.localTrust = c.localTrust;
+    s.residualTol = c.residualTol;
+    s.clipGamma = c.clipGamma;
+    s.maxStreams = c.maxStreams;
+    s.temporalArea = c.temporalArea;
+    s.gazeArea = c.gazeArea;
+    s.sharpArea = c.sharpArea;
+    s.gazeSharpArea = c.gazeSharpArea;
+    s.fxaa = c.fxaa;
+    s.dlssOn = c.dlss ? 2 : 1;
+    s.dlssQualitySet = c.dlssQuality + 1;
+    s.dlssPresetSet = c.dlssPreset + 1;
+    s.requireShared = c.requireShared;
+    s.minWidth = c.minWidth;
+    s.minHeight = c.minHeight;
+    s.minAspect = c.minAspect;
+    s.maxAspect = c.maxAspect;
+    for (auto &e : c.excludeSizes) {
+        if (s.excludeCount >= (int32_t)kVuMaxExclude) break;
+        s.exclude[s.excludeCount++] = ((uint32_t)e.w << 16) | ((uint32_t)e.h & 0xffff);
+    }
+}
+
+void SettingsToConfig(const VuSettings &s, Config &c)
+{
+    c.enabled = s.enabled != 0;
+    c.mode = ModeFromVu(s.mode);
+    c.upscaleFactor = s.upscaleFactor;
+    c.sharpHistory = s.fastHistory == 0;
+    c.bilinearEdges = s.bilinearEdges != 0;
+    c.gazeFollow = s.gazeFollow != 0;
+    c.gazeShow = s.gazeShow != 0;
+    c.gazeOffset[0] = s.gazeOffset[0];
+    c.gazeOffset[1] = s.gazeOffset[1];
+    memcpy(c.eyeProj, s.eyeProj, sizeof(c.eyeProj));
+    c.sharpness = s.sharpness;
+    c.tint = s.tint != 0;
+    c.hotkeys = s.hotkeys != 0;
+    c.maxWeight = s.maxWeight;
+    c.localTrust = s.localTrust;
+    c.residualTol = s.residualTol;
+    c.clipGamma = s.clipGamma;
+    c.maxStreams = s.maxStreams;
+    c.temporalArea = s.temporalArea;
+    if (s.gazeArea > 0.0f) c.gazeArea = s.gazeArea;   // (0: an app from before 0.6.1)
+    if (s.sharpArea > 0.0f) c.sharpArea = s.sharpArea;   // (0: an app from before 0.6.4)
+    if (s.gazeSharpArea > 0.0f) c.gazeSharpArea = s.gazeSharpArea;
+    c.fxaa = (s.fxaa == kFxaaBefore || s.fxaa == kFxaaAfter) ? s.fxaa : kFxaaOff;
+    if (s.dlssOn == 1 || s.dlssOn == 2) c.dlss = s.dlssOn == 2;
+    if (s.dlssQualitySet > 0) c.dlssQuality = s.dlssQualitySet - 1;
+    if (s.dlssPresetSet > 0) c.dlssPreset = s.dlssPresetSet - 1;
+    c.requireShared = s.requireShared != 0;
+    c.minWidth = s.minWidth;
+    c.minHeight = s.minHeight;
+    c.minAspect = s.minAspect;
+    c.maxAspect = s.maxAspect;
+    c.excludeSizes.clear();
+    int n = s.excludeCount < 0 ? 0 : (s.excludeCount > (int32_t)kVuMaxExclude ? (int32_t)kVuMaxExclude : s.excludeCount);
+    for (int i = 0; i < n; ++i) c.excludeSizes.push_back({ (int)(s.exclude[i] >> 16), (int)(s.exclude[i] & 0xffff) });
+}
+
+void Publish()
+{
+    static VuStatus st;   // only ever touched under g_workLock (render tick or worker fallback)
+    memset(&st, 0, sizeof(st));
+    const DWORD now = GetTickCount();
+    st.pid = GetCurrentProcessId();
+    st.tick = now;
+    snprintf(st.version, sizeof(st.version), "%s", VU_VERSION_STR);
+    st.hooksInstalled = g_stats.hooksInstalled;
+    st.commandLists = ControlCommandLists();
+    st.upscalesTotal = (uint32_t)g_stats.upscales;
+    if (g_rateTick == 0 || now - g_rateTick >= 1000) {
+        const float secs = g_rateTick ? (now - g_rateTick) / 1000.0f : 0.0f;
+        LONG ups = g_stats.upscales;
+        g_upsPerSec = secs > 0 ? (ups - g_upsAtRate) / secs : 0.0f;
+        g_upsAtRate = ups;
+        LONG batches = g_jobBatches;
+        g_batchesPerSec = secs > 0 ? (batches - g_batchesAtRate) / secs : 0.0f;
+        g_batchesAtRate = batches;
+        // per-stream update rates
+        StreamDesc sd[kVuMaxStreams];
+        int n = TemporalDescribe(sd, kVuMaxStreams);
+        RateRec next[kVuMaxStreams];
+        int nn = 0;
+        for (int i = 0; i < n; ++i) {
+            float rate = 0;
+            for (int k = 0; k < g_rateN; ++k)
+                if (g_rates[k].id == sd[i].id && secs > 0) rate = (float)(sd[i].runs - g_rates[k].runs) / secs;
+            next[nn++] = { sd[i].id, sd[i].runs };
+            st.streams[i] = { sd[i].id, sd[i].w, sd[i].h, sd[i].outW, sd[i].outH, sd[i].textures, rate };
+        }
+        st.streamCount = (uint32_t)n;
+        memcpy(g_rates, next, sizeof(RateRec) * nn);
+        g_rateN = nn;
+        g_rateTick = now;
+    } else if (g_sh) {
+        st.streamCount = g_sh->status.streamCount;   // keep the last rates between refreshes
+        memcpy(st.streams, (const void *)g_sh->status.streams, sizeof(st.streams));
+    }
+    st.upscalesPerSec = g_upsPerSec;
+    st.gpuMs = GpuMsRecent();
+    st.gpuMsPerSec = st.gpuMs >= 0 ? st.gpuMs * g_batchesPerSec : -1.0f;
+    PoolStatus(&st.eyePools, &st.mixedEyes);
+    st.appliedSeq = (uint32_t)g_lastSettingsSeq;
+    AcquireSRWLockShared(&g_cfgLock);
+    ConfigToSettings(g_cfg, st.current);
+    ReleaseSRWLockShared(&g_cfgLock);
+    AcquireSRWLockShared(&g_ctlLock);
+    st.texCount = g_texN;
+    memcpy(st.tex, g_texTab, sizeof(st.tex));
+    st.eventCount = g_eventN;
+    memcpy(st.events, g_events, sizeof(st.events));
+    ReleaseSRWLockShared(&g_ctlLock);
+    CopyW(st.iniPath, 260, IniPath());
+    CopyW(st.logPath, 260, g_logPath);
+    GazeFillStatus(st.gaze);
+    SeqWrite(&g_sh->statusSeq, &g_sh->status, &st, sizeof(st));
+}
+
+volatile LONG g_commandListsSeen = 0;
+
+} // namespace
+
+std::wstring ControlChannelName(bool realCompositor)
+{
+    wchar_t buf[256];
+    DWORD n = GetEnvironmentVariableW(L"VRUPSCALE_CONTROL", buf, 256);
+    if (n > 0 && n < 256) return std::wstring(buf, n);
+    if (realCompositor) return VU_CONTROL_NAME;
+    // a forced (test) process must not take over the channel of a running SteamVR
+    return std::wstring(VU_CONTROL_NAME) + L".test." + std::to_wstring(GetCurrentProcessId());
+}
+
+void ControlInit(bool realCompositor)
+{
+    std::wstring name = ControlChannelName(realCompositor);
+    const DWORD size = (DWORD)((sizeof(VuShared) + 4095) & ~4095u);
+    g_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, name.c_str());
+    const bool existed = g_map && GetLastError() == ERROR_ALREADY_EXISTS;
+    if (!g_map) {
+        LOGE("control: could not create the channel for the vrupscale app (%lu)", GetLastError());
+        return;
+    }
+    g_sh = (VuShared *)MapViewOfFile(g_map, FILE_MAP_ALL_ACCESS, 0, 0, size);
+    if (!g_sh) {
+        LOGE("control: could not map the channel (%lu)", GetLastError());
+        CloseHandle(g_map);
+        g_map = nullptr;
+        return;
+    }
+    if (!existed || g_sh->magic != kVuMagic || g_sh->layout != kVuLayout) {
+        if (existed) LOGI("control: replacing a channel with an older layout (update the app)");
+        memset((void *)g_sh, 0, sizeof(VuShared));
+    }
+    // Settings and commands already sitting in the channel are from an earlier session: the
+    // settings file holds the current ones.
+    g_lastSettingsSeq = g_sh->settingsSeq;
+    g_lastCmdSeq = g_sh->commandSeq;
+    g_sh->size = sizeof(VuShared);
+    g_sh->layout = kVuLayout;
+    MemoryBarrier();
+    g_sh->magic = kVuMagic;
+    LOGI("control: channel for the vrupscale app ready%s", existed ? " (the app is already running)" : "");
+}
+
+void ControlNoteCommandLists() { InterlockedExchange(&g_commandListsSeen, 1); }
+int ControlCommandLists() { return (int)g_commandListsSeen; }
+
+int ControlNoteTexture(const D3D11_TEXTURE2D_DESC &td, bool upscaled, UINT outW, UINT outH, const char *reason)
+{
+    const DWORD now = GetTickCount();
+    AcquireSRWLockExclusive(&g_ctlLock);
+    uint32_t i = 0;
+    for (; i < g_texN; ++i) {
+        VuTexInfo &t = g_texTab[i];
+        if (t.w == td.Width && t.h == td.Height && t.slices == td.ArraySize && t.format == (uint32_t)td.Format) break;
+    }
+    if (i == g_texN) {
+        if (g_texN < kVuMaxTex) {
+            i = g_texN++;
+        } else {   // replace the one seen least recently
+            i = 0;
+            for (uint32_t k = 1; k < g_texN; ++k)
+                if ((int32_t)(g_texTab[k].lastSeenTick - g_texTab[i].lastSeenTick) < 0) i = k;
+        }
+        g_texGen[i]++;
+    }
+    VuTexInfo &t = g_texTab[i];
+    t.w = td.Width;
+    t.h = td.Height;
+    t.slices = td.ArraySize;
+    t.format = (uint32_t)td.Format;
+    t.upscaled = upscaled ? 1 : 0;
+    t.outW = upscaled ? outW : 0;
+    t.outH = upscaled ? outH : 0;
+    t.lastSeenTick = now;
+    snprintf(t.reason, sizeof(t.reason), "%s", reason ? reason : "");
+    if (!upscaled) {
+        t.eye = 0;
+        t.contentW = t.contentH = t.contentOutW = t.contentOutH = 0;
+    }
+    int token = (int)((g_texGen[i] << 8) | i);
+    ReleaseSRWLockExclusive(&g_ctlLock);
+    return token;
+}
+
+void ControlTouchTexture(int token)
+{
+    if (token < 0) return;
+    uint32_t i = (uint32_t)token & 0xff;
+    if (i >= kVuMaxTex || g_texGen[i] != ((uint32_t)token >> 8)) return;
+    g_texTab[i].lastSeenTick = GetTickCount();   // single aligned store; races are harmless
+}
+
+// What the render thread learned about an upscaled texture while drawing it (single aligned stores:
+// a reader may briefly see a mix of old and new values, which is harmless for a status display).
+void ControlNoteTextureUse(int token, bool eye, UINT contentW, UINT contentH, UINT contentOutW, UINT contentOutH)
+{
+    if (token < 0) return;
+    uint32_t i = (uint32_t)token & 0xff;
+    if (i >= kVuMaxTex || g_texGen[i] != ((uint32_t)token >> 8)) return;
+    VuTexInfo &t = g_texTab[i];
+    t.eye = eye ? 1 : 0;
+    t.contentW = contentW;
+    t.contentH = contentH;
+    t.contentOutW = contentOutW;
+    t.contentOutH = contentOutH;
+}
+
+void ControlNoteEvent(int level, const char *line)
+{
+    if (level > 1 || !line) return;
+    // the periodic stats lines would push everything else out of the ring
+    const char *msg = strstr(line, "] ");
+    msg = msg ? strstr(msg + 2, "] ") : nullptr;
+    msg = msg ? msg + 2 : line;
+    if (strncmp(msg, "stats", 5) == 0 || strncmp(msg, "diag:", 5) == 0 || strncmp(msg, "config: ", 8) == 0) return;
+    AcquireSRWLockExclusive(&g_ctlLock);
+    snprintf(g_events[g_eventN % kVuEvents], sizeof(g_events[0]), "%s", line);
+    g_eventN++;
+    ReleaseSRWLockExclusive(&g_ctlLock);
+}
+
+// ---- the settings file, re-read while the app writes it ----------------------------------------
+// The app saves the settings file with what the upscaler runs with: its own changes (sent through the
+// channel first) and the ones made here (shortcuts, calibration), which it mirrors and saves a moment
+// later. So the file can hold a state the upscaler has already moved on from: a shortcut pressed twice
+// in quick succession, the app saving the first press after the second. Taking the whole file would
+// undo the second press. A changed file is therefore taken field by field (the fields the app shows):
+// one the file did not change keeps its current value; one it changed to a value the upscaler has had
+// since the file was last read is that older state coming back, and the current value stays; any other
+// change is an edit, and is taken. (Settings only the file holds come from the file, as before.)
+
+namespace {
+
+struct FileField {
+    size_t offset, words;   // in VuSettings (32-bit words)
+    float tol;              // floats: how far apart the file (rounded) and the value held still match; 0 = integers
+    const char *name;
+};
+#define VU_FIELD(m, tol, name) { offsetof(VuSettings, m), sizeof(((VuSettings *)nullptr)->m) / 4, tol, name }
+const FileField kFileFields[] = {
+    VU_FIELD(enabled, 0.0f, "enabled"), VU_FIELD(mode, 0.0f, "mode"), VU_FIELD(upscaleFactor, 0.006f, "upscaleFactor"),
+    VU_FIELD(sharpness, 0.006f, "sharpness"), VU_FIELD(tint, 0.0f, "debugTint"), VU_FIELD(hotkeys, 0.0f, "hotkeys"),
+    VU_FIELD(maxWeight, 0.006f, "maxWeight"), VU_FIELD(localTrust, 0.006f, "localTrust"),
+    VU_FIELD(residualTol, 0.006f, "residualTol"), VU_FIELD(clipGamma, 0.006f, "clipGamma"),
+    VU_FIELD(maxStreams, 0.0f, "maxStreams"), VU_FIELD(requireShared, 0.0f, "requireShared"),
+    VU_FIELD(minWidth, 0.0f, "minWidth"), VU_FIELD(minHeight, 0.0f, "minHeight"), VU_FIELD(minAspect, 0.006f, "minAspect"),
+    VU_FIELD(maxAspect, 0.006f, "maxAspect"),
+    { offsetof(VuSettings, excludeCount), 1 + kVuMaxExclude, 0.0f, "excludeSizes" },   // (count and list together)
+    VU_FIELD(temporalArea, 0.006f, "temporalArea"), VU_FIELD(fastHistory, 0.0f, "sharpHistory"),
+    VU_FIELD(bilinearEdges, 0.0f, "bilinearEdges"), VU_FIELD(gazeFollow, 0.0f, "followGaze"),
+    VU_FIELD(gazeShow, 0.0f, "showGaze"), VU_FIELD(gazeOffset, 0.0002f, "offset"), VU_FIELD(eyeProj, 0.0002f, "projection"),
+    VU_FIELD(gazeArea, 0.006f, "gazeArea"), VU_FIELD(sharpArea, 0.006f, "sharpnessArea"),
+    VU_FIELD(gazeSharpArea, 0.006f, "gazeSharpnessArea"), VU_FIELD(fxaa, 0.0f, "fxaa"),
+    VU_FIELD(dlssOn, 0.0f, "dlss enabled"), VU_FIELD(dlssQualitySet, 0.0f, "dlss quality"),
+    VU_FIELD(dlssPresetSet, 0.0f, "dlss preset"),
+};
+#undef VU_FIELD
+static_assert(offsetof(VuSettings, exclude) == offsetof(VuSettings, excludeCount) + 4, "excludeCount, then exclude");
+
+SRWLOCK g_fileLock = SRWLOCK_INIT;
+VuSettings g_fileSettings;        // the file's, as last read
+bool g_haveFile = false;
+constexpr int kHeld = 32;
+VuSettings g_held[kHeld];          // every state applied since, oldest first
+int g_heldN = 0;
+
+bool SameField(const VuSettings &a, const VuSettings &b, const FileField &f, bool exact)
+{
+    const uint32_t *x = (const uint32_t *)((const char *)&a + f.offset), *y = (const uint32_t *)((const char *)&b + f.offset);
+    for (size_t i = 0; i < f.words; ++i) {
+        if (x[i] == y[i]) continue;
+        if (exact || f.tol <= 0.0f) return false;
+        float u, v;
+        memcpy(&u, &x[i], 4);
+        memcpy(&v, &y[i], 4);
+        if (!(fabsf(u - v) <= f.tol)) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+void ControlFileRead(const Config &file)
+{
+    AcquireSRWLockExclusive(&g_fileLock);
+    ConfigToSettings(file, g_fileSettings);
+    g_haveFile = true;
+    g_heldN = 0;
+    ReleaseSRWLockExclusive(&g_fileLock);
+}
+
+void ControlNoteState(const Config &c)
+{
+    AcquireSRWLockExclusive(&g_fileLock);
+    if (g_heldN == kHeld) {
+        memmove(&g_held[0], &g_held[1], sizeof(g_held[0]) * (kHeld - 1));
+        --g_heldN;
+    }
+    ConfigToSettings(c, g_held[g_heldN++]);
+    ReleaseSRWLockExclusive(&g_fileLock);
+}
+
+int ControlMergeFile(Config &file, const Config &cur, char *kept, size_t keptSize)
+{
+    if (kept && keptSize) kept[0] = 0;
+    VuSettings f, c;
+    ConfigToSettings(file, f);
+    ConfigToSettings(cur, c);
+    VuSettings m = f;
+    int n = 0;
+    size_t len = 0;
+    AcquireSRWLockShared(&g_fileLock);
+    const bool have = g_haveFile;
+    for (const FileField &ff : kFileFields) {
+        if (!have) break;
+        bool keep = SameField(f, g_fileSettings, ff, true);   // not changed in the file: ours stays
+        if (!keep) {
+            for (int i = 0; i < g_heldN && !keep; ++i) keep = SameField(f, g_held[i], ff, false);
+            if (keep && !SameField(f, c, ff, false)) {   // an older state of ours: the current one stays
+                ++n;
+                if (kept && len + 32 < keptSize) len += snprintf(kept + len, keptSize - len, "%s%s", len ? ", " : "", ff.name);
+            }
+        }
+        if (keep) memcpy((char *)&m + ff.offset, (const char *)&c + ff.offset, ff.words * 4);
+    }
+    ReleaseSRWLockShared(&g_fileLock);
+    if (have) SettingsToConfig(m, file);
+    return n;
+}
+
+// Called with g_workLock held: from the render-thread tick, or from the worker thread while the
+// compositor is not passing through the hooks.
+void ControlTick()
+{
+    if (!g_sh) return;
+    int32_t seq = g_sh->settingsSeq;
+    if (!(seq & 1) && seq != g_lastSettingsSeq) {
+        VuSettings s;
+        int32_t seen = 0;
+        if (SeqRead(&g_sh->settingsSeq, &s, &g_sh->settings, sizeof(s), &seen)) {
+            g_lastSettingsSeq = seen;
+            Config nc;
+            AcquireSRWLockShared(&g_cfgLock);
+            nc = g_cfg;
+            ReleaseSRWLockShared(&g_cfgLock);
+            SettingsToConfig(s, nc);
+            SanitizeConfig(nc);
+            ApplyConfig(nc, "the vrupscale app");
+        }
+    }
+    int32_t cs = g_sh->commandSeq;
+    if (cs != g_lastCmdSeq) {
+        g_lastCmdSeq = cs;
+        uint32_t cmd = g_sh->command;
+        if (cmd == kVuCmdResetHistory) TemporalResetAll("requested by the vrupscale app");
+        else if (cmd == kVuCmdReloadIni) InterlockedExchange(&g_reloadRequested, 1);
+        else if (cmd == kVuCmdCalibrateGaze) GazeStartCalibration("the vrupscale app");
+        else if (cmd == kVuCmdResolutionChanging) ContentHint("the vrupscale app");
+    }
+    const DWORD now = GetTickCount();
+    if (g_lastPublish == 0 || now - g_lastPublish >= 250) {
+        g_lastPublish = now;
+        Publish();
+    }
+}
+
+} // namespace vu

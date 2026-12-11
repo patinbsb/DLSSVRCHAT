@@ -1,0 +1,491 @@
+// Types shared between the spatial path (upscaler.cpp) and the temporal path (temporal.cpp).
+#pragma once
+
+#include "common.h"
+#include "permutations.h"
+
+#include <initializer_list>
+
+struct VuGazeInfo;   // control_shared.h
+struct VbDlssDesc;   // ../../src/dlss_bridge.h (fork)
+
+namespace vu {
+
+constexpr UINT kSharedMask = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
+                             D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+constexpr int kSlots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+constexpr UINT kCsSrvSlots = 8;   // compute slots our passes touch (saved and restored)
+constexpr UINT kCsUavSlots = 8;
+
+enum Xform { kRaw = 0, kSrgb = 1, kFloat = 2 };
+const char *XformName(int x);
+
+extern LARGE_INTEGER g_qpf;
+extern SRWLOCK g_cfgLock;            // exclusive: reload/hotkeys; shared: readers off the render thread
+extern const GUID kGuidOurs;         // marks textures we created
+
+// Release on the render thread later, never inside D3D's own object teardown.
+void DeferRelease(IUnknown *p);
+
+class RefObj : public IUnknown {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **pp) override
+    {
+        if (!pp) return E_POINTER;
+        if (IsEqualIID(riid, __uuidof(IUnknown))) {
+            *pp = static_cast<IUnknown *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *pp = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        LONG r = InterlockedDecrement(&refs_);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    LONG RefCount() const { return refs_; }
+protected:
+    virtual ~RefObj() = default;
+private:
+    volatile LONG refs_ = 1;
+};
+
+struct Plan {
+    UINT outW = 0, outH = 0;
+    double scaleX = 1, scaleY = 1;   // output / input (the same for any part of the texture)
+    int xform = kRaw;
+    DXGI_FORMAT readFmt = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT proxyFmt = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT uavFmt = DXGI_FORMAT_UNKNOWN;
+};
+
+class Stream;   // temporal.cpp
+
+// Where a stream's picture is: the content rectangle in the source texture (sx, sy, cw x ch) and
+// in the proxy (ox, oy, outW x outH). The whole texture unless the game renders into part of it.
+struct LinkGeo {
+    UINT sx = 0, sy = 0, cw = 0, ch = 0;
+    UINT ox = 0, oy = 0, outW = 0, outH = 0;
+    bool full = true;
+};
+
+// A texture's slice range bound to a temporal history. Owns one reference to the stream.
+struct StreamLink {
+    UINT first = 0, count = 0;
+    Stream *stream = nullptr;
+    LinkGeo geo;              // the stream's content rectangle in this texture
+    LONG geoGen = -1;         // ContentProbe::gen it was taken from
+    int pool = -1;            // eye pool (where the compositor draws it), -1 = none known
+    LONG freedSeen = 0;       // g_streamsFreed when this range last tried for a history
+    bool written = false;     // the proxy slices hold temporal output at least once
+    ID3D11Buffer *linkBuf = nullptr;               // GPU: which frame this proxy range shows
+    ID3D11UnorderedAccessView *linkUAV = nullptr;
+    LONGLONG spatialQpc = 0;  // dedupe when this range falls back to the spatial path
+    LONGLONG retryQpc = 0;    // last attempt to get a stream for a fallback range
+    LONGLONG offEyeSince = 0; // (fork) first seen outside the eye viewports, waiting for an eye draw
+    LONG outGen = -1;         // g_outGen when the proxy range was last written (settings change -> repaint)
+};
+
+// Which part of a texture the game renders into. SteamVR keeps an app's larger eye textures after
+// the resolution is lowered, and the game then renders into a corner of them; a slider drag can
+// leave one eye with textures of several sizes holding the same picture. Found by watching which
+// pixels change (FP pass, temporal.hlsl): one sample per 8x8 block is compared with the last one
+// seen, and the changed samples' bounding box is read back every probeWindowMs.
+// Lives in a list on the render thread (guarded by g_workLock); its texture's TexState holds a
+// reference and marks it dead when the texture goes.
+class ContentProbe final : public RefObj {
+public:
+    ContentProbe();
+    ID3D11Device *dev = nullptr;              // key only
+    UINT texW = 0, texH = 0, slices = 0;
+    Ref<ID3D11Buffer> mem, box, staging;
+    Ref<ID3D11UnorderedAccessView> memUAV, boxUAV;
+    uint32_t primed = 0;                      // slices whose block memory holds samples
+    volatile LONG dead = 0;
+    bool pending = false;                     // a copy of the box waits in staging
+    LONGLONG windowSlot = -1;                 // windows end together for every texture (now / window length)
+    struct Box { UINT x0, y0, x1, y1; };      // pixels, exclusive; x1 == 0: nothing changed
+    Box ring[8] = {};
+    int ringN = 0, ringHead = 0, active = 0;  // windows kept, next slot, windows with changes so far
+    Box cand = {};
+    int candN = 0;
+    Box newest = {};                          // the latest window with changes, and when it ended
+    LONGLONG newestQpc = 0;
+    // the eye pool the texture was last drawn into (NotePool): a pool's textures hold the same
+    // picture, so they take a new rectangle together (no window where the eye is on two histories)
+    int pool = -1;
+    uint32_t poolEpoch = 0;
+    LONGLONG drawQpc = 0;
+    // accepted content rectangle (the whole texture until something else is established)
+    UINT rx = 0, ry = 0, rw = 0, rh = 0;
+    bool sub = false;                         // rx..rh is less than the whole texture
+    LONG gen = 0;                             // bumped when rx..rh change
+    LONGLONG acceptQpc = 0;                   // when rx..rh were accepted (0: never, the default)
+protected:
+    ~ContentProbe() override;
+};
+
+// Spatial path: which content a proxy range shows, kept on the GPU (see SDECIDE in temporal.hlsl).
+struct ContentGate {
+    ID3D11Buffer *buf = nullptr;
+    ID3D11UnorderedAccessView *uav = nullptr;
+    LONG outGen = -1;         // g_outGen when last written
+};
+
+class TexState final : public RefObj {
+public:
+    TexState();
+    LONG gen = 0;
+    uint64_t serial = 0;      // unique per TexState, never reused (unlike addresses)
+    bool failed = false;
+    D3D11_TEXTURE2D_DESC src = {};
+    Plan plan;
+    Ref<ID3D11Texture2D> proxy;
+    Ref<ID3D11UnorderedAccessView> proxyUAV;
+    LONGLONG lastQpc = 0;     // spatial path dedupe
+    uint64_t upscales = 0;
+    StreamLink links[2];
+    int nlinks = 0;
+    ContentGate gates[3];     // spatial path: [0] the whole texture, [1 + i] links[i]'s slices
+    Ref<ContentProbe> probe;  // created on first use
+    struct Area { UINT x = 0, y = 0, w = 0, h = 0; bool valid = false; };
+    Area area[2];             // spatial path: where the area is in each of (up to) two slices, in the picture
+    // [upscale] fxaa (EnsureFxaa): before the upscale, the source after FXAA, which the upscale reads
+    // instead; after it, what the upscale writes, which FXAA then writes into the proxy
+    Ref<ID3D11Texture2D> fx;
+    Ref<ID3D11ShaderResourceView> fxSRV;
+    Ref<ID3D11UnorderedAccessView> fxUAV;
+    int fxMode = 0;           // what fx is for (kFxaaBefore / kFxaaAfter; 0: none)
+    int fxFailed = 0;         // the mode whose texture could not be made (not tried again)
+protected:
+    ~TexState() override;
+};
+
+// The temporal passes of one view, recorded once into a command list and replayed for every run
+// after (temporal.cpp: StreamListReady), with what they were recorded for: the stream (by id, never
+// reused) and the views the passes bind (held, so their addresses cannot be reused either), the
+// texture's size, and which passes and shader variants were recorded (shape).
+struct RecordedRun {
+    Ref<ID3D11CommandList> list;
+    int streamId = 0;
+    Ref<ID3D11ShaderResourceView> src;
+    Ref<ID3D11UnorderedAccessView> proxy, probeMem, probeBox, link, fxUAV;
+    Ref<ID3D11ShaderResourceView> fxSRV;
+    UINT tw = 0, th = 0, n = 0;
+    uint32_t shape = 0;
+};
+
+class ViewEntry final : public RefObj {
+public:
+    ViewEntry();
+    LONG gen = 0;
+    int ctlToken = -1;                       // row in the app's texture list
+    UINT first = 0, count = 1;               // slices the compositor's view covers
+    Ref<TexState> tex;
+    Ref<ID3D11ShaderResourceView> srcRead;   // all slices of the source, typed for reading
+    Ref<ID3D11ShaderResourceView> proxySRV;  // same desc as the compositor's view, on the proxy
+    RecordedRun rec;                         // render thread only (g_workLock)
+protected:
+    ~ViewEntry() override;
+};
+
+// GPU time of one batch of upscale work (the app's GPU figure): a disjoint query and two
+// timestamps. The temporal runs in the batch take their per-pass timestamps inside it.
+struct QuerySet {
+    Ref<ID3D11Query> dj, t0, t1;
+    bool busy = false;
+    uint32_t serial = 0;      // bumped for every batch it times (PassQueries refer to it)
+};
+
+// Per-pass timestamps of one temporal run, inside its batch's disjoint query, and a copy of the
+// run's decision (Ctrl: first, new frame, ...) to tell a new frame's update from a check of a frame
+// already processed (the compositor draws each texture of the app's swapchain every frame).
+constexpr int kTPasses = 9;
+struct PassQueries {
+    Ref<ID3D11Query> t[kTPasses + 1];
+    Ref<ID3D11Buffer> ctrl;   // staging
+    bool busy = false;
+    int batch = -1;           // the QuerySet (index in DevState::q) of the batch the run was in
+    uint32_t batchSerial = 0;
+    bool batchRead = false;   // that batch's disjoint query has been read:
+    UINT64 freq = 0;          // its timestamp frequency, 0 if the clock was disjoint
+};
+
+struct DevState {
+    Ref<ID3D11Device> dev;
+    Ref<ID3D11ComputeShader> cs[SH_COUNT];
+    Ref<ID3D11Buffer> cb;          // spatial-path parameters
+    Ref<ID3D11Buffer> tcb;         // temporal-path parameters
+    // Recording the temporal passes into command lists: the deferred context they are recorded on,
+    // and the parameters the lists read (updated before each replay). Made on first use.
+    Ref<ID3D11DeviceContext> rec;
+    Ref<ID3D11Buffer> tcbRec;
+    bool recFailed = false;        // not available on this device: passes issued call by call
+    uint32_t batchSeq = 0;         // batches of work on the immediate context (a sample is timed)
+    Ref<ID3D11SamplerState> samp;  // linear clamp
+    QuerySet q[8];
+    double gpuMsSum = 0, gpuMsMax = 0;
+    int gpuSamples = 0;
+    double gpuEma = -1;            // for the app's status (not reset by the stats line)
+    DWORD gpuEmaTick = 0;
+    PassQueries pq[8];
+    LONGLONG passTimedQpc = 0;     // when a run's passes were last timed (at most 20 runs a second are)
+    int activeBatch = -1;          // the QuerySet timing the batch being recorded now (-1: none)
+    // content check of the spatial path: fingerprint and the indirect args it leaves (used at once)
+    Ref<ID3D11Buffer> gateFp, gateArgs;
+    Ref<ID3D11UnorderedAccessView> gateFpUAV, gateArgsUAV;
+    double passMs[kTPasses] = {};    // sums over new frames' updates since the last stats line / debug read
+    int passRuns = 0;                // those updates
+    double checkMs = 0;              // runs that found a frame already processed: their whole time
+    int checkRuns = 0;
+    bool ok = false;
+    struct FmtOk { DXGI_FORMAT f; bool ok; };
+    std::vector<FmtOk> uavFmts;
+};
+
+bool UavStoreSupported(DevState *ds, DXGI_FORMAT f);
+// [upscale] fxaa: makes (or drops) ts's FXAA texture for this mode. Returns the mode FXAA runs in for
+// the texture: mode, or kFxaaOff if it is off or its texture could not be made.
+int EnsureFxaa(DevState *ds, TexState *ts, int mode);
+
+// Sets compute SRV slots 0..7 and UAV slots 0..7 (unlisted slots become null). The UAVs are set
+// first, so a texture written by the previous pass can be bound for reading by this one.
+void BindCS(ID3D11DeviceContext *ctx, std::initializer_list<ID3D11ShaderResourceView *> srvs,
+            std::initializer_list<ID3D11UnorderedAccessView *> uavs);
+void SetCS(ID3D11DeviceContext *ctx, ID3D11ComputeShader *shader);
+void SetCSConstants(ID3D11DeviceContext *ctx, ID3D11Buffer *cb);   // slot 0
+// The compute bindings our passes last made on one context, so that BindCS, SetCS and
+// SetCSConstants skip what is bound already (consecutive passes share many views, and every one of
+// these calls costs SteamVR's thread CPU time). Active for its scope (a nested scope saves and
+// restores the outer one); used under g_workLock. cleared: the context's compute stage is known to
+// be empty (a deferred context that was just reset); otherwise the first binding of each is made in full.
+struct CsCache {
+    ID3D11DeviceContext *ctx = nullptr;
+    ID3D11ComputeShader *shader = nullptr;
+    ID3D11Buffer *cb = nullptr;
+    ID3D11ShaderResourceView *srv[kCsSrvSlots] = {};
+    ID3D11UnorderedAccessView *uav[kCsUavSlots] = {};
+    UINT nsrv = 0, nuav = 0;   // slots that may hold something other than null
+};
+void CsCacheBegin(ID3D11DeviceContext *ctx, bool cleared, CsCache &outer);   // outer: saved, for CsCacheEnd
+void CsCacheEnd(const CsCache &outer);
+class CsCacheScope {
+public:
+    CsCacheScope(ID3D11DeviceContext *ctx, bool cleared);
+    ~CsCacheScope();
+    CsCacheScope(const CsCacheScope &) = delete;
+    CsCacheScope &operator=(const CsCacheScope &) = delete;
+private:
+    CsCache saved_;
+};
+
+// ---- temporal.cpp ---------------------------------------------------------------------------
+
+struct TParams {   // cbuffer TParams in temporal.hlsl
+    uint32_t size01[4];
+    uint32_t size23[4];
+    uint32_t size4out[4];
+    float scaleInfo[4];
+    uint32_t rcasCon[4];
+    float tune0[4];
+    float tune1[4];
+    uint32_t misc[4];
+    float debugFlow[4];
+    float tune2[4];
+    uint32_t region[4];      // output region with history: x0, y0, w, h
+    uint32_t lkCells[4];     // L3 cells: first x, y, count x, y (strided)
+    uint32_t refCells[4];    // L2 cells: first x, y, count x, y
+    uint32_t searchBox[4];   // L4 pixels: x0, y0, w, h
+    uint32_t strides[4];     // LK cell step, global-fit step (in LK cells), 0, 0
+    uint32_t srcRect[4];     // content origin in the source x, y | source texture w, h
+    uint32_t dstRect[4];     // content origin in the proxy x, y | proxy w, h
+    uint32_t marks[4];       // gaze ring x, y | calibration cross x, y (content output px; ~0u = none)
+    float tune3[4];          // localCheck (bits), localAgree (input px), localAperture, 0
+    uint32_t work[4];        // L4 pixels the pyramid is built over (x0, y0, x1, y1): the region and a margin
+    uint32_t sharp[4];       // the sharpening area: w, h (centred on the region, at least its size), 0, 0
+};
+static_assert(sizeof(TParams) == 336, "cbuffer layout must match temporal.hlsl");
+
+class ContentProbe;
+// One temporal run: its parameters and what it binds, worked out on the CPU (PrepareStream), then
+// issued call by call or by replaying the view's recorded command list (RunStream).
+struct StreamRun {
+    StreamLink *link = nullptr;
+    ViewEntry *ve = nullptr;
+    ContentProbe *probe = nullptr;
+    uint32_t sliceMask = 0;
+    UINT tw = 0, th = 0, n = 0;
+    uint32_t shape = 0;        // which passes and shader variants it issues (SHAPE_* in temporal.cpp)
+    bool reset = false;        // the history starts over this run
+    bool dlssDue = false;      // (fork) DLSS for the new frame this texture was found to hold
+    bool dlssWatch = false;    // (fork) vrupscale's passes now; read back whether the frame was new
+    bool dlssHold = false;     // (fork) no evaluation: a new frame shows the latest DLSS image (Stream::holdOff)
+    uint64_t dlssFrame = 0;    // (fork) the stream's compositor frame of this draw (Stream::frameNo)
+    TParams p;
+};
+
+// (fork) DLSS stage, dlss.cpp. Render thread.
+bool DlssReady(ID3D11Device *dev);           // [dlss] on and NGX initialized (starts it the first time)
+bool DlssEvaluate(::VbDlssDesc &d);            // one eye; false: failed (fall back)
+void DlssForget(uint64_t key);               // a history whose stream is gone (any thread)
+void DlssLogStats(ID3D11Device *dev, double seconds);
+
+// Identifies where a draw renders to (render target description + viewport). Used only to
+// decide whether a new texture continues an existing eye history; robust to swap-chain rotation.
+struct OutSig {
+    UINT rtW = 0, rtH = 0;
+    DXGI_FORMAT rtFmt = DXGI_FORMAT_UNKNOWN;
+    int vx = 0, vy = 0, vw = 0, vh = 0;
+    bool valid = false;
+    bool operator==(const OutSig &o) const
+    {
+        return valid && o.valid && rtW == o.rtW && rtH == o.rtH && rtFmt == o.rtFmt && vx == o.vx && vy == o.vy &&
+               vw == o.vw && vh == o.vh;
+    }
+};
+
+OutSig CaptureOutSig(ID3D11DeviceContext *ctx);
+StreamLink *FindLink(TexState *ts, UINT first, UINT count);
+// Finds or creates the link (and history) for this view's slices. Returns nullptr if no link
+// could be made; a link whose stream is null means "spatial path for this slice range".
+StreamLink *ResolveStream(DevState *ds, ID3D11DeviceContext *ctx, ViewEntry *ve, LONGLONG now);
+void ReleaseLink(StreamLink &l);
+bool StreamWantsRun(StreamLink *link, TexState *ts, LONGLONG now, LONGLONG dedupeTicks);
+void StreamTouch(StreamLink *link, TexState *ts, LONGLONG now);
+void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, StreamRun &r);
+// True if r can be replayed from its view's command list: recorded now if it has none for r's
+// stream, views and shape. False when command lists are not available (then issue it call by call).
+bool StreamListReady(DevState *ds, StreamRun &r);
+// replay: from the command list (the context's state is left as it was); otherwise call by call,
+// on the context's compute stage as saved by the caller.
+void RunStream(ID3D11DeviceContext *ctx, DevState *ds, StreamRun &r, bool replay, LONGLONG now);
+void ReleaseStreamRef(Stream *s);
+void TemporalSweep();
+void TemporalResetAll(const char *why);
+// Per-pass GPU times of the temporal runs (always collected when gpuTiming is on): names of the
+// timed pass groups, and collection of finished query sets into ds->passMs once their batch's
+// disjoint query was read (wait = block until every pending set is readable; tests only).
+// PollQueries reads the batch queries (wait likewise).
+void PollQueries(DevState *ds, ID3D11DeviceContext *ctx, bool wait = false);
+extern const char *const kTPassNames[kTPasses];
+extern const UINT kTParamsBytes;   // size of the temporal passes' constant buffer
+// Set when replayed command lists turned out not to run on the GPU (TemporalPollCounters): every
+// run is issued call by call from then on.
+extern volatile LONG g_listsOff;
+// Bumped by every settings change: proxies are repainted even if their source did not change.
+extern volatile LONG g_outGen;
+bool CreateGateResources(DevState *ds);
+bool EnsureGate(DevState *ds, ContentGate &g);
+void ReleaseGate(ContentGate &g);
+// Fingerprints the source slices and compares them with what the gate's proxy shows. Leaves the
+// indirect args (2 entries of gx, gy, gz, one of gx2, gy2, gz and one of gx3, gy3, gz; zeros when
+// unchanged) in ds->gateArgs. Binds the temporal constant buffer. False: could not run (dispatch
+// directly instead).
+bool RunContentGate(ID3D11DeviceContext *ctx, DevState *ds, TexState *ts, ID3D11ShaderResourceView *src, UINT first,
+                    UINT count, int xform, ContentGate &g, bool force, UINT gx, UINT gy, UINT gz, UINT gx2, UINT gy2,
+                    UINT gx3, UINT gy3);
+// The spatial path's area (FSR 1 inside, a cheap upscale outside): the size and placement rules of
+// a stream's region (temporal.cpp's PlanRegion / PlaceRegion), for the slices first.. of a texture
+// in its picture. side: the eye when the texture is not an array of both (-1 unknown). Fills the
+// gaze markers as well. False: no area (it is everything, or more than two slices).
+struct SpatialArea {
+    UINT band = 0;
+    UINT content[4] = {};               // the picture in the proxy: x0, y0, x1, y1
+    UINT region[2][4] = {};             // per slice: x, y, w, h (proxy px)
+    UINT sharp[2][4] = {};              // per slice: the sharpening area, centred on the region (holds it)
+    bool sharpBeyond = false;           // ... which reaches past the region
+    uint32_t marks[2][4] = { { ~0u, ~0u, ~0u, ~0u }, { ~0u, ~0u, ~0u, ~0u } };
+};
+// What the spatial path writes of a texture's proxy (output px: x, y, w, h): the game's picture
+// and a band around it when it renders into part of the texture, else all of it (also for a few
+// seconds after the app's notice of a resolution change, while the picture may grow).
+void SpatialSpan(const TexState *ts, LONGLONG now, uint32_t span[4]);
+// One view's spatial upscale (EASU or bilinear) into its proxy; (fork v11) also the fallback fill
+// of a scaled proxy when the DLSSFLOW3 bridge fails (temporal.cpp RunStream).
+struct SJob {
+    ViewEntry *ve;
+    UINT first, count;   // array slices to process
+    int side;            // QJob::side
+};
+void SpatialFallback(ID3D11DeviceContext *ctx, DevState *ds, const SJob &job, LONGLONG now);
+bool PlaceSpatialArea(TexState *ts, UINT first, UINT count, int side, SpatialArea &a);
+
+// Content rectangles: reads finished observation windows and starts new ones (render tick).
+void PollProbes(ID3D11DeviceContext *ctx, ID3D11Device *dev);
+// The vrupscale app changed the game's render resolution (SteamVR's resolution) just now: for a few
+// seconds, observation windows are short and only the latest ones count, so the new picture size
+// is found within a fraction of a second instead of seconds. Caller holds g_workLock.
+void ContentHint(const char *who);
+// The texture's content rectangle as the temporal path uses it (whole texture if unknown).
+LinkGeo ContentGeo(const TexState *ts);
+// Eye pools: textures the compositor draws into the same eye viewport. Called at each draw with
+// what it renders to; returns the pool (-1 when the viewport does not identify an eye).
+int NotePool(const OutSig &sig, TexState *ts, StreamLink *link, LONGLONG now);
+// True if the textures of link's eye pool are not all on one history right now: then every one
+// of them is upscaled spatially, so the eye does not alternate between temporal and spatial.
+bool PoolMixed(const StreamLink *link, const TexState *ts, LONGLONG now);
+// Eye textures in the app's list: is ts one of a pool of at least two similar textures?
+bool PoolEyeTexture(int pool, const TexState *ts, LONGLONG now);
+void PoolStatus(int *pools, int *mixed);   // for the app: eye pools seen lately, and how many are mixed
+// Was another upscaled texture (not notSerial) of this kind drawn into that eye viewport in the last
+// second, and after since?
+bool PoolHasUpscaledLike(const OutSig &sig, DXGI_FORMAT fmt, UINT w, UINT h, LONGLONG now, uint64_t notSerial, LONGLONG since);
+void StreamPause(StreamLink *link);       // link's eye is on the spatial path for now
+void PollPassQueries(DevState *ds, ID3D11DeviceContext *ctx, bool wait);
+void TemporalLogStats(ID3D11DeviceContext *ctx, ID3D11Device *dev, double seconds);
+void TemporalPollCounters(ID3D11DeviceContext *ctx, ID3D11Device *dev);   // every ~0.5 s from the render tick
+void TemporalPollNewFrames(ID3D11DeviceContext *ctx, ID3D11Device *dev, LONGLONG now);   // (fork) every render tick
+// (fork) pose.cpp: a new frame's global motion fit (the GLOBAL pass's 16 floats for its slice), and the
+// render tick that matches those to the dashboard app's poses
+void PoseProbeMeasure(int streamId, int slice, int side, UINT w, UINT h, LONGLONG qpc, const float *model);
+void PoseProbeTick(LONGLONG now);
+// (fork) pose.cpp: the homography (current input pixel -> previous) of an eye's head rotation since
+// its history's last frame, for a DLSS evaluation at the draw that first shows a new frame
+// (firstDraw), or false (no pose: the flow). Any other evaluation (firstDraw false) forgets the
+// history's pose, so the next one starts over. Render thread.
+bool PoseMotion(uint64_t key, int side, UINT w, UINT h, LONGLONG qpc, bool firstDraw, float H[9]);
+// (fork) pose.cpp, posePick: the candidate frames for the GPU to pick from (VbDlssDesc poseBase,
+// poseMask, poseExpect, poseRot, poseProj): the game frames -3..+4 around the time match, the
+// rotation of each that the feed has. False: no feed or no match (the flow). Render thread.
+bool PoseCandidates(int side, LONGLONG qpc, ::VbDlssDesc &d);
+struct StreamDesc { uint32_t id, w, h, outW, outH, textures; uint64_t runs; };
+int TemporalDescribe(StreamDesc *out, int max);
+
+// ---- upscaler.cpp ---------------------------------------------------------------------------
+// Installs a new configuration: live values take effect at once; anything that changes which
+// textures are upscaled or how large (factor, size rules) re-plans them.
+void ApplyConfig(const Config &nc, const char *source);
+
+// Eye tracking (gaze.cpp). side: 0 left eye, 1 right, -1 not known. Points are in the eye's
+// picture, 0..1 from the top left.
+void GazeTick();                                     // render thread: new samples, calibration
+bool GazeStartCalibration(const char *by);           // false (and a message in the status) if it can't run
+bool GazePoint(int side, float *u, float *v);        // calibrated gaze; false = no live tracking
+void GazeTarget(int side, float *u, float *v);       // straight ahead (the calibration cross)
+bool GazeCalibrating();
+bool GazeShowRing();                                 // draw the gaze ring (Show gaze, or just calibrated)
+void GazeFillStatus(VuGazeInfo &g);
+void GazeShutdown();
+float GpuMsRecent();                 // recent GPU ms per batch of upscale work, < 0 if not measured
+extern volatile LONG g_jobBatches;   // batches of upscale work issued on an immediate context (timed ones)
+void ControlTickFromWorker();        // the app channel when the render thread is not ticking
+
+// ---- control.cpp (channel to the vrupscale app) -------------------------------------------
+void ControlInit(bool realCompositor);
+void ControlTick();                  // caller holds g_workLock
+void ControlNoteCommandLists();
+int ControlCommandLists();
+int ControlNoteTexture(const D3D11_TEXTURE2D_DESC &td, bool upscaled, UINT outW, UINT outH, const char *reason);
+void ControlTouchTexture(int token);
+void ControlNoteTextureUse(int token, bool eye, UINT contentW, UINT contentH, UINT contentOutW, UINT contentOutH);
+// The settings file, re-read while the app writes it (see control.cpp): what was read from it last,
+// every state applied since, and a changed file merged against those.
+void ControlFileRead(const Config &file);
+void ControlNoteState(const Config &c);
+int ControlMergeFile(Config &file, const Config &cur, char *kept, size_t keptSize);
+
+} // namespace vu

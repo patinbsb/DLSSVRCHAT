@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 patinbsb
+Copyright (c) 2026 DLSSVRCHAT Contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -19,3 +19,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Note on Third-Party Components:
+This MIT License applies to the original DLSSVRCHAT source code in this
+repository. Third-party components and redistributable binaries (including
+NVIDIA DLSS / NGX runtime libraries, Valve OpenVR, MinHook, and vrupscale)
+remain governed by their respective licenses as detailed in
+THIRD_PARTY_NOTICES.md and the licenses/ directory.
