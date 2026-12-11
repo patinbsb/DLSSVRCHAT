@@ -20,6 +20,7 @@ Real-time **NVIDIA DLSS Super Resolution** for **VRChat in SteamVR**, running in
   - **AMD / Intel / GTX GPUs:** **Unsupported.** Requires an **NVIDIA GeForce RTX 20-series or newer** GPU with recent drivers (supporting DLSS Transformer Preset M).
   - **Linux / Proton:** **Unsupported** (Windows 10/11 64-bit Direct3D 11 only).
 - **D4N1 Avatar Required:** DLSS activates only while wearing an avatar equipped with the included Modular Avatar `DLSSVRCHAT Rig` prefab with OSC enabled in VRChat. Without one, SteamVR passes through VRChat's original image untouched.
+- **Avatar Shaders & Own-Body Stencil Note:** DLSS upscaling works on **any** humanoid avatar, but automatic **own-body trail protection** (keeping moving hands/arms crisp and trail-free) requires shaders with stencil properties — **Poiyomi** (Toon/Pro, including locked shaders), **lilToon** (including outlines), or similar. Avatars using Unity `Standard`, `Filamented`, or custom shaders without stencil properties are safely skipped during build: DLSS still upscales normally, but your own moving hands/body may show trails/smear unless those materials use Poiyomi/lilToon (or manually write `Stencil { Ref 180 WriteMask 252 Comp Always Pass Replace }`).
 
 ---
 

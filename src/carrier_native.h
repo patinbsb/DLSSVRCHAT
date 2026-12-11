@@ -1,5 +1,5 @@
 // DLSSFLOW4 native carrier (D4N1), CPU reference (PROTOCOL.md). Included inside namespace d2 by carrier.h.
-// The live bridge decodes on the GPU (src/d2_decode.hlsl); the avatar shader (Unity, Kumaly/DLSSFLOW4 Carrier D4N1)
+// The live bridge decodes on the GPU (src/d2_decode.hlsl); the avatar shader (Unity, DLSSVRCHAT/Carrier D4N1)
 // encodes. All three must agree byte for byte.
 //
 // Wire format (D4N1 v1):

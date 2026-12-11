@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using nadena.dev.ndmf;
 using UnityEngine;
+using UnityEngine.Animations;
 using VRC.SDK3.Avatars.Components;
 
 [assembly: ExportsPlugin(typeof(DLSSVRCHAT.Editor.DLSSVRCHATNDMFPlugin))]
@@ -116,10 +117,37 @@ namespace DLSSVRCHAT.Editor
         private static void AlignRigToViewPosition(BuildContext ctx, Transform rigRoot)
         {
             var desc = ctx.AvatarRootObject.GetComponent<VRCAvatarDescriptor>();
-            if (desc == null || rigRoot.parent == null) return;
-            Vector3 worldViewPos = ctx.AvatarRootObject.transform.TransformPoint(desc.ViewPosition);
-            rigRoot.position = worldViewPos;
-            rigRoot.rotation = ctx.AvatarRootObject.transform.rotation;
+            var anim = ctx.AvatarRootObject.GetComponent<Animator>();
+            Transform head = anim != null ? anim.GetBoneTransform(HumanBodyBones.Head) : null;
+
+            if (head != null && rigRoot.IsChildOf(head))
+            {
+                Debug.LogWarning("[DLSSVRCHAT] DLSSVRCHAT Rig is parented under the Head bone! VRChat scales the local player's Head bone to (0,0,0) in first-person, which will hide the carrier. Drag DLSSVRCHAT Rig onto the AVATAR ROOT instead.");
+            }
+
+            if (desc != null)
+            {
+                rigRoot.position = ctx.AvatarRootObject.transform.TransformPoint(desc.ViewPosition);
+                rigRoot.rotation = ctx.AvatarRootObject.transform.rotation;
+            }
+            rigRoot.localScale = Vector3.one;
+
+            // Follow Head position & rotation via ParentConstraint WITHOUT parenting under Head
+            // (so VRChat's local-player Head bone (0,0,0) scale never shrinks the 4m carrier bounds).
+            if (head != null && !rigRoot.IsChildOf(head))
+            {
+                var pc = rigRoot.GetComponent<ParentConstraint>();
+                if (pc == null) pc = rigRoot.gameObject.AddComponent<ParentConstraint>();
+                while (pc.sourceCount > 0) pc.RemoveSource(0);
+                pc.AddSource(new ConstraintSource { sourceTransform = head, weight = 1f });
+                pc.SetTranslationOffset(0, Quaternion.Inverse(head.rotation) * (rigRoot.position - head.position));
+                pc.SetRotationOffset(0, (Quaternion.Inverse(head.rotation) * rigRoot.rotation).eulerAngles);
+                pc.translationAxis = Axis.X | Axis.Y | Axis.Z;
+                pc.rotationAxis = Axis.X | Axis.Y | Axis.Z;
+                pc.weight = 1f;
+                pc.locked = true;
+                pc.constraintActive = true;
+            }
         }
 
         private static Material TryCreateStencilClone(BuildContext ctx, Material orig)

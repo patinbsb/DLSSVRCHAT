@@ -122,13 +122,17 @@ try {
   $zipPath=Join-Path $revision $zipName
   if(Test-Path -LiteralPath $zipPath){Remove-Item -LiteralPath $zipPath -Force}
   Compress-Archive -Path (Join-Path $package '*') -DestinationPath $zipPath -CompressionLevel Optimal
-  $sums=@(
+  $sumLines=@(
    "$(Digest $zipPath)  $zipName",
    "$(Digest (Join-Path $package 'DLSSVRCHAT.exe'))  DLSSVRCHAT.exe",
    "$(Digest (Join-Path $package 'files/dlssflow3_bridge.dll'))  files/dlssflow3_bridge.dll",
    "$(Digest (Join-Path $package 'files/dxgi.dll'))  files/dxgi.dll",
    "$(Digest (Join-Path $package 'dlssflow3jitter/bin/win64/driver_dlssflow3jitter.dll'))  dlssflow3jitter/bin/win64/driver_dlssflow3jitter.dll"
-  ) -join "`n"
+  )
+  Get-ChildItem -LiteralPath (Join-Path $package 'avatar') -Filter '*.unitypackage' -ErrorAction SilentlyContinue | ForEach-Object {
+   $sumLines += "$(Digest $_.FullName)  $($_.Name)"
+  }
+  $sums = $sumLines -join "`n"
   [IO.File]::WriteAllText((Join-Path $revision 'SHA256SUMS.txt'),$sums + "`n",(New-Object Text.UTF8Encoding($false)))
   Write-Host "Release ZIP created: $zipPath"
  }

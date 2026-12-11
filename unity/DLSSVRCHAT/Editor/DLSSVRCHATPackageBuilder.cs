@@ -257,14 +257,15 @@ namespace DLSSVRCHAT.Editor
             menu = SaveOrUpdateAsset(Generated + "/DLSSVRCHAT_Menu.asset", menu);
 
             // 5. Assemble the self-contained drop-in Prefab.
+            // IMPORTANT: Do NOT use ModularAvatarBoneProxy(Head) to parent under the Head bone!
+            // In VRChat, the local player's Head bone is scaled to (0,0,0) in first-person ("HeadChop"),
+            // which collapses any child renderer's bounds to zero and frustum-culls the Carrier quad.
+            // Instead, DLSSVRCHAT Rig stays at Avatar Root and DLSSVRCHATNDMFPlugin attaches a
+            // ParentConstraint targeting Head (position + rotation only, never inheriting Head's zero scale).
             var rig = new GameObject(RigName);
             try
             {
                 rig.AddComponent<DLSSVRCHATConfig>();
-
-                var boneProxy = rig.AddComponent<ModularAvatarBoneProxy>();
-                boneProxy.boneReference = HumanBodyBones.Head;
-                boneProxy.attachmentMode = BoneProxyAttachmentMode.AsChildAtRoot;
 
                 var mergeAnim = rig.AddComponent<ModularAvatarMergeAnimator>();
                 mergeAnim.animator = controller;

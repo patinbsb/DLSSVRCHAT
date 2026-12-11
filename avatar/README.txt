@@ -41,10 +41,21 @@ expression parameters, or expression menus by hand.
   (aligned to your ViewPosition) with a compact 4m bounding box (green bounds).
 - Automatic Own-Body Stencil Guard (NDMF build pass): at build/upload time,
   clones your avatar's body/outfit materials in memory (Poiyomi Pro/Toon
-  including locked shaders, lilToon, or any shader with stencil properties) and
-  writes 6-bit stencil magic 180/252 — preserving stencil bits 0..1 for anime
-  eye-through-hair effects — so moving hands and arms stay completely trail-free
-  without ever editing your original material files.
+  including locked shaders, lilToon including outlines, or any shader exposing
+  standard stencil properties) and writes 6-bit stencil magic 180/252 —
+  preserving stencil bits 0..1 for anime eye-through-hair effects — so moving
+  hands and arms stay trail-free without ever editing your original material
+  files.
+
+IMPORTANT — Avatar Shader Note (Own-Body Trails):
+  DLSS upscaling works on ANY humanoid avatar, regardless of shader. However,
+  automatic own-body trail protection ONLY activates on materials whose shader
+  exposes stencil properties (Poiyomi Toon/Pro, lilToon, etc.). If your avatar
+  uses Unity Standard, Filamented, or custom shaders without stencil properties,
+  those materials are safely skipped during build — DLSS will still run, but
+  moving hands/arms may show noticeable motion blur or trails unless you use
+  Poiyomi/lilToon or add `Stencil { Ref 180 WriteMask 252 Comp Always Pass
+  Replace }` to your custom shader.
 
 -------------------------------------------------------------------------------
 4. In VRChat
